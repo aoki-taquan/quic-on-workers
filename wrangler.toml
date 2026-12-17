@@ -1,0 +1,17 @@
+name = "quic-on-workers"
+main = "src/index.ts"
+# Inbound UDP (udp_ingress) is on by default from this date.
+compatibility_date = "2026-12-16"
+
+[build]
+command = "npm run build:wasm"
+watch_dir = ["crates", "src"]
+
+[observability]
+enabled = true
+
+# Local development only: `wrangler dev` listens on this UDP port and feeds
+# the connect() handler. In production a Spectrum UDP app plays this role.
+[[connect]]
+protocol = "udp"
+port = 4433

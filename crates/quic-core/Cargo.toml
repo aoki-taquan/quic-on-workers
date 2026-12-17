@@ -1,0 +1,27 @@
+[package]
+name = "quic-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+# 0.0.9 calls std::time::Instant::now(), which panics on wasm32-unknown-unknown.
+h3 = "=0.0.8"
+http = "1"
+bytes = "1"
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+web-time = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+getrandom = { version = "0.2", features = ["js"] }
+console_error_panic_hook = "0.1"
