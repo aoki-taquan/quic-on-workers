@@ -6,6 +6,7 @@
   "scripts": {
     "build:wasm": "./scripts/build-wasm.sh",
     "dev": "wrangler dev",
+    "dev:cert": "./scripts/dev-cert.sh",
     "deploy": "wrangler deploy",
     "types": "wrangler types",
     "typecheck": "wrangler types && tsc --noEmit",

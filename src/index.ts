@@ -6,6 +6,11 @@ interface Env {
 	TLS_CERT?: string;
 	/** PEM private key (secret). */
 	TLS_KEY?: string;
+	/**
+	 * Alt-Svc value advertised on plain HTTP responses so browsers discover
+	 * the QUIC endpoint, e.g. `h3="quic.example.com:443"; ma=86400`.
+	 */
+	ALT_SVC?: string;
 }
 
 export default {
@@ -23,7 +28,11 @@ export default {
 	},
 
 	// The same app over the Worker's regular HTTP entrypoint.
-	fetch(request: Request): Promise<Response> {
-		return app(request, "http");
+	async fetch(request: Request, env: Env): Promise<Response> {
+		const response = await app(request, "http");
+		if (!env.ALT_SVC) return response;
+		const headers = new Headers(response.headers);
+		headers.set("alt-svc", env.ALT_SVC);
+		return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 	},
 } satisfies ExportedHandler<Env>;

@@ -68,6 +68,27 @@ HTTP/3 対応の curl があれば `curl -k --http3-only https://localhost:4433/
 | `/stream` | 200ms ごとに 1 行ずつストリーミング |
 | `/bytes/<n>` | n バイトのダミーデータ |
 
+## Chrome で開く
+
+Chromium 158 で、ページ表示・200KB の POST・ストリーミング・3MB × 6 本の並列ダウンロードがすべて `h3` で通ることを確認しています。
+
+ローカルでは、Chrome が信頼できる固定の証明書が必要です。次のコマンドが自己署名証明書を `.dev.vars` に書き、Chrome の起動フラグを表示します。
+
+```bash
+npm run dev:cert
+```
+
+`npm run dev` を再起動し、表示されたフラグ（`--origin-to-force-quic-on` など）を付けて Chrome を起動して `https://localhost:4433/` を開きます。
+
+本番では正規の証明書に加えて、ブラウザに「ここで h3 が話せる」と知らせる必要があります（ブラウザは最初から QUIC では繋ぎに来ません）。`ALT_SVC` 変数を設定すると、Worker の通常の HTTP レスポンスに `Alt-Svc` ヘッダが付きます。
+
+```toml
+[vars]
+ALT_SVC = 'h3="quic.example.com:443"; ma=86400'
+```
+
+この場合、Worker が出す証明書は `Alt-Svc` を返した側のホスト名（ページの URL のホスト名）に対して有効である必要があります。また、ゾーンの HTTP/3 設定が有効だと Cloudflare 自身も `Alt-Svc` を付けるので、無効にしておきます。この本番での経路は未検証です。
+
 ## デプロイ
 
 1. Worker をデプロイします。
@@ -111,7 +132,6 @@ Pro / Business ゾーンでは Worker オリジンの UDP アプリはゾーン�
 - リクエストボディはメモリにバッファします（上限 8 MiB）。レスポンスはストリーミングです。
 - TLS ハンドシェイクを WASM で行うので、CPU 時間の上限が小さいプラン（Workers Free の 10ms）では足りない可能性があります。
 - `h3` は 0.0.8 に固定しています（0.0.9 は `std::time::Instant` を使っており `wasm32-unknown-unknown` で panic するため）。
-- ブラウザから使うには、正規の証明書に加えて `Alt-Svc` ヘッダか HTTPS DNS レコードで h3 を広告する必要があります。
 
 ## 構成
 
