@@ -1,5 +1,5 @@
 import wasmModule from "../pkg/quic_core_bg.wasm";
-import { initSync, QuicServer } from "../pkg/quic_core.js";
+import { canonicalAddress, initSync, QuicServer } from "../pkg/quic_core.js";
 
 initSync({ module: wasmModule });
 
@@ -18,6 +18,11 @@ export interface QuicOptions {
 	send(remote: string, datagram: Uint8Array): void;
 	/** Called once every connection has fully closed. */
 	finished(): void;
+}
+
+/** Client address in the exact form `QuicOptions.send` reports destinations. */
+export function normalizeAddress(address: string): string | undefined {
+	return canonicalAddress(address);
 }
 
 interface QuicRequest {

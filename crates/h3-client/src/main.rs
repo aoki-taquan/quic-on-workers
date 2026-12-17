@@ -1,9 +1,10 @@
 //! Minimal HTTP/3 client for exercising the Worker.
 //!
-//!   h3-client [--insecure] [--connect IP:PORT] [--rebind] [-d BODY] URL
+//!   h3-client [--insecure] [--connect IP:PORT] [--rebind] [--pause SECS] [-d BODY] URL
 //!
 //! With --rebind the request is sent twice on one connection, switching to a
 //! new local UDP port in between to simulate the client changing address.
+//! --pause waits that long after switching before the second request.
 //!
 //! Prints status and headers to stderr and the response body to stdout.
 
@@ -69,6 +70,7 @@ impl ServerCertVerifier for NoVerify {
 async fn main() -> Result<(), Error> {
     let mut insecure = false;
     let mut rebind = false;
+    let mut pause = 0u64;
     let mut connect: Option<String> = None;
     let mut body: Option<String> = None;
     let mut url: Option<String> = None;
@@ -77,6 +79,7 @@ async fn main() -> Result<(), Error> {
         match arg.as_str() {
             "--insecure" | "-k" => insecure = true,
             "--rebind" => rebind = true,
+            "--pause" => pause = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--connect" => connect = args.next(),
             "-d" => body = args.next(),
             _ => url = Some(arg),
@@ -138,8 +141,12 @@ async fn main() -> Result<(), Error> {
             let socket = std::net::UdpSocket::bind(bind)?;
             eprintln!("* rebinding to {}", socket.local_addr()?);
             endpoint.rebind(socket)?;
+            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
         }
-        let request = http::Request::builder().method(method).uri(uri.clone()).body(())?;
+        let request = http::Request::builder()
+            .method(method)
+            .uri(uri.clone())
+            .body(())?;
         let mut stream = send_request.send_request(request).await?;
         if let Some(body) = &body {
             stream.send_data(Bytes::from(body.clone())).await?;
@@ -155,7 +162,8 @@ async fn main() -> Result<(), Error> {
         let mut total = 0usize;
         while let Some(mut chunk) = stream.recv_data().await? {
             total += chunk.remaining();
-            out.write_all(&chunk.copy_to_bytes(chunk.remaining())).await?;
+            out.write_all(&chunk.copy_to_bytes(chunk.remaining()))
+                .await?;
         }
         out.flush().await?;
         eprintln!("* body: {total} bytes");

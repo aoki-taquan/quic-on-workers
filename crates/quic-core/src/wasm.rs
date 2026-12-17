@@ -33,6 +33,13 @@ fn config(
     })
 }
 
+/// Normalise a client address (`ip:port`) to the form used for datagram
+/// destinations, so the two can be compared as strings.
+#[wasm_bindgen(js_name = canonicalAddress)]
+pub fn canonical_address(address: &str) -> Option<String> {
+    address.parse::<SocketAddr>().ok().map(|a| a.to_string())
+}
+
 #[wasm_bindgen]
 pub struct QuicServer {
     inner: Server,
