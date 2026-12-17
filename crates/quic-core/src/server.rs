@@ -20,16 +20,20 @@ use h3::error::Code;
 use http::{HeaderName, HeaderValue, Response, StatusCode};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{
-    ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event, IdleTimeout, ServerConfig,
-    TransportConfig, VarInt,
+    ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event, IdleTimeout,
+    MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use web_time::Instant;
 
 use crate::h3quic::{self, H3Conn, Shared};
 
-/// Spectrum drops fragmented UDP, so never exceed the QUIC minimum datagram size.
-const MAX_DATAGRAM: u16 = 1200;
+/// Every connection starts at the QUIC minimum datagram size, which is safe on
+/// any path (Spectrum drops fragmented UDP).
+const INITIAL_DATAGRAM: u16 = 1200;
+/// Path MTU discovery probes upward from there, to at most this size
+/// (a 1500-byte Ethernet MTU minus IPv6 and UDP headers).
+const MAX_DATAGRAM: u16 = 1452;
 /// Request bodies are buffered in memory before being handed to the app.
 const MAX_REQUEST_BODY: usize = 8 * 1024 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,9 +101,14 @@ pub fn server_config(identity: TlsIdentity) -> Result<Arc<ServerConfig>, String>
         .max_concurrent_bidi_streams(VarInt::from_u32(100))
         .max_concurrent_uni_streams(VarInt::from_u32(16))
         .max_idle_timeout(Some(IdleTimeout::try_from(IDLE_TIMEOUT).unwrap()))
-        .initial_mtu(MAX_DATAGRAM)
-        .min_mtu(MAX_DATAGRAM)
-        .mtu_discovery_config(None);
+        .initial_mtu(INITIAL_DATAGRAM)
+        .min_mtu(INITIAL_DATAGRAM);
+    // A probe is only adopted once the client acknowledges it, and a later
+    // black hole drops the connection back to the minimum, so a path that
+    // cannot carry larger datagrams just stays at 1200.
+    let mut mtu_discovery = MtuDiscoveryConfig::default();
+    mtu_discovery.upper_bound(MAX_DATAGRAM);
+    transport.mtu_discovery_config(Some(mtu_discovery));
     config.transport_config(Arc::new(transport));
     Ok(Arc::new(config))
 }
@@ -153,7 +162,7 @@ impl Server {
         endpoint_config
             .max_udp_payload_size(MAX_DATAGRAM)
             .expect("valid payload size");
-        let endpoint = Endpoint::new(Arc::new(endpoint_config), Some(config), false, None);
+        let endpoint = Endpoint::new(Arc::new(endpoint_config), Some(config), true, None);
         let pool = LocalPool::new();
         let spawner = pool.spawner();
         Self {
