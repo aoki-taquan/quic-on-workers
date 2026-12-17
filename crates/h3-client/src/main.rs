@@ -1,6 +1,9 @@
 //! Minimal HTTP/3 client for exercising the Worker.
 //!
-//!   h3-client [--insecure] [--connect IP:PORT] [-d BODY] URL
+//!   h3-client [--insecure] [--connect IP:PORT] [--rebind] [-d BODY] URL
+//!
+//! With --rebind the request is sent twice on one connection, switching to a
+//! new local UDP port in between to simulate the client changing address.
 //!
 //! Prints status and headers to stderr and the response body to stdout.
 
@@ -65,6 +68,7 @@ impl ServerCertVerifier for NoVerify {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let mut insecure = false;
+    let mut rebind = false;
     let mut connect: Option<String> = None;
     let mut body: Option<String> = None;
     let mut url: Option<String> = None;
@@ -72,6 +76,7 @@ async fn main() -> Result<(), Error> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--insecure" | "-k" => insecure = true,
+            "--rebind" => rebind = true,
             "--connect" => connect = args.next(),
             "-d" => body = args.next(),
             _ => url = Some(arg),
@@ -127,30 +132,36 @@ async fn main() -> Result<(), Error> {
     let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
 
     let method = if body.is_some() { "POST" } else { "GET" };
-    let request = http::Request::builder().method(method).uri(uri).body(())?;
-    let mut stream = send_request.send_request(request).await?;
-    if let Some(body) = body {
-        stream.send_data(Bytes::from(body)).await?;
-    }
-    stream.finish().await?;
+    let rounds = if rebind { 2 } else { 1 };
+    for round in 0..rounds {
+        if round > 0 {
+            let socket = std::net::UdpSocket::bind(bind)?;
+            eprintln!("* rebinding to {}", socket.local_addr()?);
+            endpoint.rebind(socket)?;
+        }
+        let request = http::Request::builder().method(method).uri(uri.clone()).body(())?;
+        let mut stream = send_request.send_request(request).await?;
+        if let Some(body) = &body {
+            stream.send_data(Bytes::from(body.clone())).await?;
+        }
+        stream.finish().await?;
 
-    let response = stream.recv_response().await?;
-    eprintln!("< HTTP/3 {}", response.status());
-    for (name, value) in response.headers() {
-        eprintln!("< {name}: {}", value.to_str().unwrap_or("<binary>"));
+        let response = stream.recv_response().await?;
+        eprintln!("< HTTP/3 {}", response.status());
+        for (name, value) in response.headers() {
+            eprintln!("< {name}: {}", value.to_str().unwrap_or("<binary>"));
+        }
+        let mut out = tokio::io::stdout();
+        let mut total = 0usize;
+        while let Some(mut chunk) = stream.recv_data().await? {
+            total += chunk.remaining();
+            out.write_all(&chunk.copy_to_bytes(chunk.remaining())).await?;
+        }
+        out.flush().await?;
+        eprintln!("* body: {total} bytes");
     }
-    let mut out = tokio::io::stdout();
-    let mut total = 0usize;
-    while let Some(mut chunk) = stream.recv_data().await? {
-        total += chunk.remaining();
-        out.write_all(&chunk.copy_to_bytes(chunk.remaining()))
-            .await?;
-    }
-    out.flush().await?;
-    eprintln!("* body: {total} bytes");
 
     drop(send_request);
-    drop(stream);
     let _ = drive.await;
     endpoint.wait_idle().await;
     Ok(())

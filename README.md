@@ -7,8 +7,12 @@ Cloudflare Workers の [inbound UDP（public beta）](https://developers.cloudfl
 QUIC client ──UDP──▶ Spectrum (本番) / wrangler dev (ローカル)
                          │  1 UDP フロー = connect() 1 回
                          ▼
-                 Worker connect(socket)
-                   src/quic.ts      … データグラムの受け渡し・タイマー・fetch 呼び出し
+                 Worker connect(socket)          … 状態なし。接続 ID を見て転送するだけ
+                   src/routing.ts
+                         │  WebSocket（1 メッセージ = 1 データグラム）
+                         ▼
+                 Durable Object QuicConnection   … QUIC 接続 1 本につき 1 個
+                   src/quic.ts      … タイマー・fetch 呼び出し
                    quic-core (WASM) … quinn-proto + rustls + h3（I/O なしの状態機械）
                          │  Request
                          ▼
@@ -18,6 +22,20 @@ QUIC client ──UDP──▶ Spectrum (本番) / wrangler dev (ローカル)
 - QUIC / TLS 1.3 は [quinn-proto](https://crates.io/crates/quinn-proto) + rustls (ring)、HTTP/3 は [h3](https://crates.io/crates/h3) を WebAssembly にしたもの。
 - WASM 側は I/O を一切せず、「受信データグラムを入れる → 送信データグラム・次のタイマー・HTTP リクエストを取り出す」だけの API です。
 - HTTP/3 リクエストは `Request` に変換され、`src/app.ts` のハンドラが返した `Response` がストリーミングで返ります（フロー制御に合わせてバックプレッシャあり）。
+
+### クライアントのアドレス変更（コネクションマイグレーション）
+
+UDP フローは「クライアント IP + ポート」ごとに別の `connect()` 呼び出しになるので、フロー側に QUIC の状態を置くと、アドレスが変わった瞬間に接続が切れます。そこで状態は Durable Object に置き、**接続 ID でルーティング**しています。
+
+- サーバが発行する接続 ID は 16 バイトで、先頭 8 バイトが Durable Object の名前です。
+- `connect()` はフローの最初のパケットの宛先接続 ID を見て、その Durable Object に WebSocket で繋ぎ、以後データグラムを中継します。新規接続（Initial パケット）ならランダムな名前で新しい Durable Object を作ります。
+- クライアントのアドレスが変わると新しいフローになりますが、パケットの接続 ID は同じなので同じ Durable Object に届きます。あとは quinn が新しい経路を検証して接続を続けます。
+
+同梱クライアントの `--rebind` で確認できます（1 本の接続でリクエスト → UDP ポートを変更 → もう一度リクエスト）。
+
+```bash
+npm run client -- -k --connect 127.0.0.1:4433 --rebind https://localhost:4433/stream
+```
 
 ## 必要なもの
 
@@ -126,8 +144,11 @@ Pro / Business ゾーンでは Worker オリジンの UDP アプリはゾーン�
 ## 制限・注意
 
 - **本番（Spectrum 経由）では未検証**です。ローカルの `wrangler dev`（workerd 同梱の UDP リスナー）でのみ動作確認しています。
-- ドキュメントでは `socket.readable` のチャンクは `Uint8Array` ですが、wrangler 4.175 同梱の workerd では `Datagram`（`.data` を持つ）で届きます。`src/quic.ts` は両方に対応し、受け取った形式に合わせて返信します。
-- UDP フロー（クライアント IP + ポート）ごとに `connect()` が別々に呼ばれ、状態はその呼び出しの中にしかありません。そのため**コネクションマイグレーションは無効**、0-RTT も使いません。クライアントのアドレスが変わると再接続になります。
+- ドキュメントでは `socket.readable` のチャンクは `Uint8Array` ですが、wrangler 4.175 同梱の workerd では `Datagram`（`.data` を持つ）で届きます。`src/index.ts` は両方に対応し、受け取った形式に合わせて返信します。
+- 接続 ID の先頭 8 バイトは接続中ずっと同じなので、経路上の観測者はアドレス変更の前後を同じ接続だと関連付けられます（QUIC が本来避けたい性質です）。0-RTT は使いません。
+- ハンドシェイク完了前にアドレスが変わった場合は追従できません。
+- 新しいフローの Initial パケット 1 個ごとに Durable Object が 1 つ起動します。送信元を詐称した大量の Initial に対する防御（Retry など）は入っていません。
+- パケットは Worker → Durable Object を WebSocket で 1 段経由します。ローカルでは 30MB のダウンロードが約 2.0 秒から約 3.3 秒になりました。
 - QUIC のデータグラムは 1200 バイトから始め、経路 MTU 探索（DPLPMTUD）で最大 1452 バイトまで広げます。Spectrum は断片化した UDP を落としますが、プローブはクライアントが ACK したときだけ採用されるので、通らない経路では 1200 のままです。
 - リクエストボディはメモリにバッファします（上限 8 MiB）。レスポンスはストリーミングです。
 - TLS ハンドシェイクを WASM で行うので、CPU 時間の上限が小さいプラン（Workers Free の 10ms）では足りない可能性があります。
@@ -137,8 +158,9 @@ Pro / Business ゾーンでは Worker オリジンの UDP アプリはゾーン�
 
 | パス | 内容 |
 | --- | --- |
-| `src/index.ts` | Worker エントリ（`connect()` と `fetch()`） |
-| `src/quic.ts` | UDP フロー ⇄ WASM の橋渡し |
+| `src/index.ts` | Worker エントリ（`connect()` と `fetch()`）と Durable Object |
+| `src/routing.ts` | 接続 ID によるパケットのルーティング |
+| `src/quic.ts` | データグラム ⇄ WASM の橋渡し |
 | `src/app.ts` | アプリ本体（fetch 形式） |
 | `crates/quic-core` | QUIC + HTTP/3 の sans-IO サーバ（Rust → WASM） |
 | `crates/h3-client` | テスト用 HTTP/3 クライアント |

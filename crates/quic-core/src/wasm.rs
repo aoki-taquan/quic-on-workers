@@ -7,7 +7,7 @@ use std::sync::Arc;
 use js_sys::{Array, JsString, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
-use crate::server::{server_config, Server, TlsIdentity};
+use crate::server::{server_config, Server, TlsIdentity, CID_PREFIX_LEN};
 
 thread_local! {
     /// TLS setup (and dev certificate generation) is reused across flows in an isolate.
@@ -36,29 +36,35 @@ fn config(
 #[wasm_bindgen]
 pub struct QuicServer {
     inner: Server,
+    destination: String,
 }
 
 #[wasm_bindgen]
 impl QuicServer {
-    /// `remote` is the client's `ip:port`. Without a certificate and key
-    /// (PEM), a self-signed certificate for `localhost` is generated.
+    /// `cid_prefix` (8 bytes) starts every connection ID this server issues.
+    /// Without a certificate and key (PEM), a self-signed certificate for
+    /// `localhost` is generated.
     #[wasm_bindgen(constructor)]
     pub fn new(
-        remote: &str,
+        cid_prefix: &[u8],
         cert_pem: Option<String>,
         key_pem: Option<String>,
     ) -> Result<QuicServer, JsError> {
         console_error_panic_hook::set_once();
-        let remote: SocketAddr = remote
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let cid_prefix: [u8; CID_PREFIX_LEN] = cid_prefix
+            .try_into()
+            .map_err(|_| JsError::new("connection ID prefix must be 8 bytes"))?;
         Ok(Self {
-            inner: Server::new(config(cert_pem, key_pem)?, remote),
+            inner: Server::new(config(cert_pem, key_pem)?, cid_prefix),
+            destination: String::new(),
         })
     }
 
-    pub fn recv(&mut self, datagram: &[u8]) {
-        self.inner.recv(datagram)
+    /// Feed a datagram received from the client address `remote` (`ip:port`).
+    pub fn recv(&mut self, remote: &str, datagram: &[u8]) {
+        if let Ok(remote) = remote.parse::<SocketAddr>() {
+            self.inner.recv(remote, datagram)
+        }
     }
 
     #[wasm_bindgen(js_name = handleTimeout)]
@@ -74,9 +80,15 @@ impl QuicServer {
 
     #[wasm_bindgen(js_name = pollTransmit)]
     pub fn poll_transmit(&mut self) -> Option<Uint8Array> {
-        self.inner
-            .poll_transmit()
-            .map(|datagram| Uint8Array::from(datagram.as_slice()))
+        let (destination, datagram) = self.inner.poll_transmit()?;
+        self.destination = destination.to_string();
+        Some(Uint8Array::from(datagram.as_slice()))
+    }
+
+    /// Client address (`ip:port`) the last polled datagram must be sent to.
+    #[wasm_bindgen(js_name = transmitDestination)]
+    pub fn transmit_destination(&self) -> String {
+        self.destination.clone()
     }
 
     /// Returns `{ id, method, url, headers: [name, value][], body }` or undefined.
