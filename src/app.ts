@@ -1,14 +1,21 @@
 import type { Env } from "./env";
 
+/** The part of the execution context an app handler can rely on. */
+export type AppContext = Pick<ExecutionContext, "waitUntil">;
+
 /**
  * The application: an ordinary Workers fetch handler. It serves both HTTP/3
  * requests arriving over the QUIC connections this Worker terminates and
  * requests to the Worker's normal HTTP entrypoint.
+ *
+ * For HTTP/3 it is called directly from the invocation that holds the QUIC
+ * connection, so all requests on one connection share that invocation's
+ * limits, and `ctx.waitUntil` extends that invocation.
  */
 export async function app(
 	request: Request,
 	env: Env,
-	ctx: ExecutionContext,
+	ctx: AppContext,
 	transport: "h3-in-worker" | "http",
 ): Promise<Response> {
 	const url = new URL(request.url);

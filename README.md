@@ -25,10 +25,10 @@ QUIC client ──UDP──▶ Spectrum (本番) / wrangler dev (ローカル)
 
 ### アプリから見た動き
 
-`src/app.ts` は普通の Workers の fetch ハンドラ（`request, env, ctx`）です。HTTP/3 のリクエストは `ctx.exports` 経由で Worker 自身のエントリポイント（`H3App`）を呼ぶので、通常の HTTP リクエストと同じ扱いになります。
+`src/app.ts` は普通の Workers の fetch ハンドラと同じ形（`request, env, ctx`）です。HTTP/3 のリクエストでは、QUIC 接続を持っている呼び出し（`connect()` または Durable Object）の中から直接呼ばれます。
 
-- リクエストごとに独立した呼び出しになり、CPU 時間やサブリクエスト数の上限もリクエスト単位です。
-- `ctx.waitUntil` はそのまま使えます。
+- 同じ接続のリクエストは 1 回の呼び出しを共有するので、CPU 時間やサブリクエスト数の上限は接続単位で効きます。
+- `ctx.waitUntil` は使えます（接続を持っている呼び出しを延命します）。
 - クライアントの IP は `cf-connecting-ip`（と `x-real-ip`）ヘッダで渡ります。クライアントが送ってきた `cf-*` ヘッダは捨てます。アドレス変更後は新しいアドレスになります。
 - レスポンスを返し終えた時点でアップロードが残っていれば打ち切ります（クライアントには `H3_NO_ERROR` でストリームの停止を通知）。
 
@@ -169,7 +169,6 @@ Pro / Business ゾーンでは Worker オリジンの UDP アプリはゾーン�
 - 既定の構成は「自分の UDP フローが閉じた後も `connect()` の呼び出しが生き続け、タイマーと WebSocket が動く」ことに依存しています。ローカルの workerd では動きますが、本番でどこまで生きられるかは未確認です。だめな場合は `QUIC_STATE = "durable-object"` に切り替えてください。
 - ローカルでの 30MB ダウンロードは、既定の構成で約 2.1 秒、`durable-object` で約 3.0 秒でした。アドレス変更後は既定の構成でも Durable Object 経由になります。
 - QUIC のデータグラムは 1200 バイトから始め、経路 MTU 探索（DPLPMTUD）で最大 1452 バイトまで広げます。Spectrum は断片化した UDP を落としますが、プローブはクライアントが ACK したときだけ採用されるので、通らない経路では 1200 のままです。
-- アプリの呼び出しは、接続を持っている `connect()`（または Durable Object）から見るとサブリクエスト 1 回です。そのため 1 本の接続で処理できるリクエスト数は、その呼び出しのサブリクエスト上限までです。
 - `request.cf`（国や ASN など）は付きません。トレーラは送受信とも非対応です。
 - TLS ハンドシェイクを WASM で行うので、CPU 時間の上限が小さいプラン（Workers Free の 10ms）では足りない可能性があります。
 - `h3` は 0.0.8 に固定しています（0.0.9 は `std::time::Instant` を使っており `wasm32-unknown-unknown` で panic するため）。
