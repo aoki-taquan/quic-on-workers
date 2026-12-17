@@ -7,7 +7,7 @@ use std::sync::Arc;
 use js_sys::{Array, JsString, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
-use crate::server::{server_config, Server, TlsIdentity, CID_PREFIX_LEN};
+use crate::server::{server_config, BodyRead, Server, TlsIdentity, CID_PREFIX_LEN};
 
 thread_local! {
     /// TLS setup (and dev certificate generation) is reused across flows in an isolate.
@@ -98,7 +98,7 @@ impl QuicServer {
         self.destination.clone()
     }
 
-    /// Returns `{ id, method, url, headers: [name, value][], body }` or undefined.
+    /// Returns `{ id, method, url, headers: [name, value][], remote }` or undefined.
     #[wasm_bindgen(js_name = pollRequest)]
     pub fn poll_request(&mut self) -> JsValue {
         let Some(request) = self.inner.poll_request() else {
@@ -120,8 +120,20 @@ impl QuicServer {
         set("method", &JsValue::from_str(&request.method));
         set("url", &JsValue::from_str(&request.url));
         set("headers", &headers);
-        set("body", &Uint8Array::from(&request.body[..]));
+        set("remote", &JsValue::from_str(&request.remote.to_string()));
         object.into()
+    }
+
+    /// Next piece of the body of request `id`: a `Uint8Array`, `null` at the
+    /// end, `undefined` if nothing has arrived yet, or `false` if the upload failed.
+    #[wasm_bindgen(js_name = readBody)]
+    pub fn read_body(&mut self, id: u32) -> JsValue {
+        match self.inner.read_body(id) {
+            BodyRead::Chunk(chunk) => Uint8Array::from(&chunk[..]).into(),
+            BodyRead::Pending => JsValue::UNDEFINED,
+            BodyRead::End => JsValue::NULL,
+            BodyRead::Error => JsValue::FALSE,
+        }
     }
 
     /// `headers` is an array of `[name, value]` pairs.

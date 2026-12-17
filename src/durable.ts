@@ -1,5 +1,4 @@
 import { DurableObject } from "cloudflare:workers";
-import { app } from "./app";
 import type { Env } from "./env";
 import { QuicEngine } from "./quic";
 import { decodeFrame, encodeFrame, prefixFromKey } from "./routing";
@@ -63,7 +62,7 @@ export class QuicConnection extends DurableObject<Env> {
 				cidPrefix: prefixFromKey(key),
 				cert: this.env.TLS_CERT,
 				key: this.env.TLS_KEY,
-				fetch: (request) => app(request, "h3-in-worker"),
+				fetch: (request) => this.ctx.exports.H3App.fetch(request),
 				send: (remote, datagram) => this.#relays.get(remote)?.send(datagram),
 				finished: () => {
 					this.#engine = undefined;

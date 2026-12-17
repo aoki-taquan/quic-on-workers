@@ -1,7 +1,9 @@
-import { app } from "./app";
 import type { Env } from "./env";
 import { normalizeAddress, QuicEngine } from "./quic";
 import { decodeFrame, encodeFrame, prefixFromKey, type Route, routePacket } from "./routing";
+
+/** Hands an HTTP/3 request to the application. */
+export type FetchApp = (request: Request) => Promise<Response>;
 
 /** Open a WebSocket to the Durable Object for a connection. */
 async function attach(env: Env, route: Route, path: string, remote: string): Promise<WebSocket | undefined> {
@@ -27,7 +29,7 @@ async function attach(env: Env, route: Route, path: string, remote: string): Pro
  * finds the same Durable Object by connection ID and relays through it to the
  * owner.
  */
-export async function handleFlow(socket: Socket, env: Env): Promise<void> {
+export async function handleFlow(socket: Socket, env: Env, fetchApp: FetchApp): Promise<void> {
 	const { remoteAddress } = await socket.opened;
 	const remote = remoteAddress && normalizeAddress(remoteAddress);
 	if (!remote) return;
@@ -56,7 +58,7 @@ export async function handleFlow(socket: Socket, env: Env): Promise<void> {
 				const route = routePacket(packet);
 				if (!route) continue;
 				if (stateInFlow && route.fresh) {
-					await ownConnection(env, route, remote, packet, read, reply, () => reader.cancel());
+					await ownConnection(env, fetchApp, route, remote, packet, read, reply, () => reader.cancel());
 					return;
 				}
 				const relay = await attach(env, route, stateInFlow ? "relay" : "flow", remote);
@@ -83,6 +85,7 @@ export async function handleFlow(socket: Socket, env: Env): Promise<void> {
 /** Run the QUIC connection(s) opened on this flow until they have all closed. */
 async function ownConnection(
 	env: Env,
+	fetchApp: FetchApp,
 	route: Route,
 	remote: string,
 	firstPacket: Uint8Array,
@@ -100,7 +103,7 @@ async function ownConnection(
 		cidPrefix: prefixFromKey(route.key),
 		cert: env.TLS_CERT,
 		key: env.TLS_KEY,
-		fetch: (request) => app(request, "h3-in-worker"),
+		fetch: fetchApp,
 		send: (destination, datagram) => {
 			if (flowOpen && destination === remote) {
 				reply(datagram);

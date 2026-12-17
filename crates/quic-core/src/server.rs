@@ -9,11 +9,13 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use futures::channel::mpsc;
 use futures::executor::{LocalPool, LocalSpawner};
+use futures::future::{select, Either};
 use futures::task::LocalSpawnExt;
 use futures::StreamExt;
 use h3::error::Code;
@@ -35,8 +37,9 @@ const INITIAL_DATAGRAM: u16 = 1200;
 /// Path MTU discovery probes upward from there, to at most this size
 /// (a 1500-byte Ethernet MTU minus IPv6 and UDP headers).
 const MAX_DATAGRAM: u16 = 1452;
-/// Request bodies are buffered in memory before being handed to the app.
-const MAX_REQUEST_BODY: usize = 8 * 1024 * 1024;
+/// Request body bytes held per request before we stop reading from the
+/// stream, which makes QUIC flow control push back on the client.
+const REQUEST_BODY_BUFFER: usize = 256 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Headers that are meaningless (and forbidden) in HTTP/3.
@@ -114,13 +117,36 @@ pub fn server_config(identity: TlsIdentity) -> Result<Arc<ServerConfig>, String>
     Ok(Arc::new(config))
 }
 
-/// A complete HTTP request waiting for the application to answer it.
+/// The head of an HTTP request waiting for the application to answer it.
+/// Its body is read separately with [`Server::read_body`].
 pub struct Request {
     pub id: u32,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, Vec<u8>)>,
-    pub body: Bytes,
+    /// Client address at the time the request arrived.
+    pub remote: SocketAddr,
+}
+
+/// Result of asking for the next piece of a request body.
+pub enum BodyRead {
+    Chunk(Bytes),
+    /// Nothing buffered yet; ask again after feeding more input.
+    Pending,
+    End,
+    /// The client reset the stream or the request is gone.
+    Error,
+}
+
+/// Request body received but not yet taken by the application.
+#[derive(Default)]
+struct Body {
+    chunks: VecDeque<Bytes>,
+    buffered: usize,
+    ended: bool,
+    failed: bool,
+    /// The stream reader, parked until the application makes room.
+    reader: Option<Waker>,
 }
 
 enum ResponsePart {
@@ -141,6 +167,7 @@ struct App {
     next_id: u32,
     requests: VecDeque<Request>,
     responders: HashMap<u32, Responder>,
+    bodies: HashMap<u32, Rc<RefCell<Body>>>,
 }
 
 type SharedApp = Rc<RefCell<App>>;
@@ -287,6 +314,34 @@ impl Server {
         self.app.borrow_mut().requests.pop_front()
     }
 
+    /// Take the next chunk of the body of request `id`.
+    pub fn read_body(&mut self, id: u32) -> BodyRead {
+        let Some(body) = self.app.borrow().bodies.get(&id).cloned() else {
+            return BodyRead::Error;
+        };
+        let read = {
+            let mut body = body.borrow_mut();
+            if let Some(chunk) = body.chunks.pop_front() {
+                body.buffered -= chunk.len();
+                if let Some(reader) = body.reader.take() {
+                    reader.wake();
+                }
+                BodyRead::Chunk(chunk)
+            } else if body.failed {
+                BodyRead::Error
+            } else if body.ended {
+                BodyRead::End
+            } else {
+                BodyRead::Pending
+            }
+        };
+        if matches!(read, BodyRead::Chunk(_)) {
+            // Reading may resume, which can release flow control credit.
+            self.drive();
+        }
+        read
+    }
+
     /// Start the response for request `id`. Returns false if the request is gone.
     pub fn respond(&mut self, id: u32, status: u16, headers: &[(String, Vec<u8>)]) -> bool {
         let mut response = Response::new(());
@@ -397,41 +452,28 @@ impl Server {
 }
 
 async fn serve_connection(shared: Shared, app: SharedApp, spawner: LocalSpawner) {
-    let mut h3 = match h3::server::Connection::new(H3Conn::new(shared)).await {
+    let mut h3 = match h3::server::Connection::new(H3Conn::new(shared.clone())).await {
         Ok(h3) => h3,
         Err(_) => return,
     };
     while let Ok(Some(resolver)) = h3.accept().await {
         let app = app.clone();
+        let shared = shared.clone();
         let _ = spawner.spawn_local(async move {
-            let _ = serve_request(resolver, &app).await;
+            let _ = serve_request(resolver, &app, &shared).await;
         });
     }
 }
 
 type Resolver = h3::server::RequestResolver<H3Conn, Bytes>;
 
-async fn serve_request(resolver: Resolver, app: &SharedApp) -> Result<(), h3::error::StreamError> {
+async fn serve_request(
+    resolver: Resolver,
+    app: &SharedApp,
+    shared: &Shared,
+) -> Result<(), h3::error::StreamError> {
     let (request, stream) = resolver.resolve_request().await?;
     let (mut send, mut recv) = stream.split();
-
-    let mut body = BytesMut::new();
-    while let Some(mut chunk) = recv.recv_data().await? {
-        if body.len() + chunk.remaining() > MAX_REQUEST_BODY {
-            recv.stop_sending(Code::H3_NO_ERROR);
-            let mut response = Response::new(());
-            *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
-            send.send_response(response).await?;
-            return send.finish().await;
-        }
-        while chunk.has_remaining() {
-            let part = chunk.chunk();
-            body.extend_from_slice(part);
-            let n = part.len();
-            chunk.advance(n);
-        }
-    }
-    let _ = recv.recv_trailers().await;
 
     let (parts, ()) = request.into_parts();
     let authority = parts
@@ -457,9 +499,11 @@ async fn serve_request(resolver: Resolver, app: &SharedApp) -> Result<(), h3::er
         .iter()
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
         .collect();
+    let remote = shared.borrow().conn.remote_address();
 
     let (tx, mut rx) = mpsc::unbounded();
     let backlog = Rc::new(Cell::new(0usize));
+    let body = Rc::new(RefCell::new(Body::default()));
     let id = {
         let mut app = app.borrow_mut();
         let id = app.next_id;
@@ -471,17 +515,51 @@ async fn serve_request(resolver: Resolver, app: &SharedApp) -> Result<(), h3::er
                 backlog: backlog.clone(),
             },
         );
+        app.bodies.insert(id, body.clone());
         app.requests.push_back(Request {
             id,
             method: parts.method.as_str().to_owned(),
             url,
             headers,
-            body: body.freeze(),
+            remote,
         });
         id
     };
 
-    let result = async {
+    // Move the request body from the stream into the buffer, pausing while
+    // the buffer is full so that the client is held back by flow control.
+    let upload = async {
+        loop {
+            std::future::poll_fn(|cx| {
+                let mut body = body.borrow_mut();
+                if body.buffered < REQUEST_BODY_BUFFER {
+                    Poll::Ready(())
+                } else {
+                    body.reader = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+            match recv.recv_data().await {
+                Ok(Some(mut chunk)) => {
+                    let chunk = chunk.copy_to_bytes(chunk.remaining());
+                    let mut body = body.borrow_mut();
+                    body.buffered += chunk.len();
+                    body.chunks.push_back(chunk);
+                }
+                Ok(None) => {
+                    body.borrow_mut().ended = true;
+                    return;
+                }
+                Err(_) => {
+                    body.borrow_mut().failed = true;
+                    return;
+                }
+            }
+        }
+    };
+
+    let download = async {
         while let Some(part) = rx.next().await {
             match part {
                 ResponsePart::Head(response) => send.send_response(response).await?,
@@ -497,8 +575,23 @@ async fn serve_request(resolver: Resolver, app: &SharedApp) -> Result<(), h3::er
         }
         send.stop_stream(Code::H3_INTERNAL_ERROR);
         Ok(())
+    };
+
+    // The request is over once the response is; an upload still in progress
+    // at that point is abandoned.
+    let (result, upload_finished) = {
+        futures::pin_mut!(upload, download);
+        match select(upload, download).await {
+            Either::Left(((), download)) => (download.await, true),
+            Either::Right((result, _)) => (result, false),
+        }
+    };
+    if !upload_finished {
+        recv.stop_sending(Code::H3_NO_ERROR);
+        body.borrow_mut().failed = true;
     }
-    .await;
-    app.borrow_mut().responders.remove(&id);
+    let mut app = app.borrow_mut();
+    app.responders.remove(&id);
+    app.bodies.remove(&id);
     result
 }

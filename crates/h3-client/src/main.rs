@@ -1,9 +1,10 @@
 //! Minimal HTTP/3 client for exercising the Worker.
 //!
-//!   h3-client [--insecure] [--connect IP:PORT] [--rebind] [--pause SECS] [-d BODY] URL
+//!   h3-client [--insecure] [--connect IP:PORT] [--rebind] [--pause SECS] [-d BODY | --upload BYTES] URL
 //!
 //! With --rebind the request is sent twice on one connection, switching to a
 //! new local UDP port in between to simulate the client changing address.
+//! --upload streams that many bytes of filler as the request body.
 //! --pause waits that long after switching before the second request.
 //!
 //! Prints status and headers to stderr and the response body to stdout.
@@ -71,6 +72,7 @@ async fn main() -> Result<(), Error> {
     let mut insecure = false;
     let mut rebind = false;
     let mut pause = 0u64;
+    let mut upload = 0usize;
     let mut connect: Option<String> = None;
     let mut body: Option<String> = None;
     let mut url: Option<String> = None;
@@ -79,6 +81,7 @@ async fn main() -> Result<(), Error> {
         match arg.as_str() {
             "--insecure" | "-k" => insecure = true,
             "--rebind" => rebind = true,
+            "--upload" => upload = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--pause" => pause = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--connect" => connect = args.next(),
             "-d" => body = args.next(),
@@ -134,7 +137,11 @@ async fn main() -> Result<(), Error> {
     let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
     let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
 
-    let method = if body.is_some() { "POST" } else { "GET" };
+    let method = if body.is_some() || upload > 0 {
+        "POST"
+    } else {
+        "GET"
+    };
     let rounds = if rebind { 2 } else { 1 };
     for round in 0..rounds {
         if round > 0 {
@@ -147,11 +154,23 @@ async fn main() -> Result<(), Error> {
             .method(method)
             .uri(uri.clone())
             .body(())?;
-        let mut stream = send_request.send_request(request).await?;
-        if let Some(body) = &body {
-            stream.send_data(Bytes::from(body.clone())).await?;
-        }
-        stream.finish().await?;
+        let (mut sender, mut stream) = send_request.send_request(request).await?.split();
+        // Upload while reading: the server may answer (and stop reading)
+        // before it has seen the whole request body.
+        let body = body.clone();
+        let uploading = tokio::spawn(async move {
+            if let Some(body) = body {
+                sender.send_data(Bytes::from(body)).await?;
+            }
+            let block = Bytes::from(vec![b'u'; 64 * 1024]);
+            let mut remaining = upload;
+            while remaining > 0 {
+                let size = remaining.min(block.len());
+                sender.send_data(block.slice(..size)).await?;
+                remaining -= size;
+            }
+            sender.finish().await
+        });
 
         let response = stream.recv_response().await?;
         eprintln!("< HTTP/3 {}", response.status());
@@ -167,6 +186,9 @@ async fn main() -> Result<(), Error> {
         }
         out.flush().await?;
         eprintln!("* body: {total} bytes");
+        if let Err(error) = uploading.await? {
+            eprintln!("* upload ended early: {error}");
+        }
     }
 
     drop(send_request);

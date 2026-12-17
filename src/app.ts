@@ -1,9 +1,16 @@
+import type { Env } from "./env";
+
 /**
- * The application. It is an ordinary fetch-style handler and is served both
- * over HTTP/3 (QUIC terminated inside the Worker) and over the Worker's
- * normal HTTP entrypoint.
+ * The application: an ordinary Workers fetch handler. It serves both HTTP/3
+ * requests arriving over the QUIC connections this Worker terminates and
+ * requests to the Worker's normal HTTP entrypoint.
  */
-export async function app(request: Request, transport: "h3-in-worker" | "http"): Promise<Response> {
+export async function app(
+	request: Request,
+	env: Env,
+	ctx: ExecutionContext,
+	transport: "h3-in-worker" | "http",
+): Promise<Response> {
 	const url = new URL(request.url);
 
 	if (url.pathname === "/") {
@@ -12,8 +19,18 @@ export async function app(request: Request, transport: "h3-in-worker" | "http"):
 			transport,
 			method: request.method,
 			url: request.url,
+			clientIp: request.headers.get("cf-connecting-ip"),
 			headers: Object.fromEntries(request.headers),
 		});
+	}
+
+	// Consume a streamed upload and report its size.
+	if (url.pathname === "/upload") {
+		let bytes = 0;
+		if (request.body) {
+			for await (const chunk of request.body) bytes += chunk.byteLength;
+		}
+		return Response.json({ bytes });
 	}
 
 	if (url.pathname === "/echo") {

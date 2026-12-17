@@ -12,7 +12,7 @@ export interface QuicOptions {
 	/** Certificate chain and private key in PEM. Omit both for a self-signed dev certificate. */
 	cert?: string;
 	key?: string;
-	/** Called for every HTTP/3 request. */
+	/** Called for every HTTP/3 request. The request body is streamed. */
 	fetch(request: Request): Response | Promise<Response>;
 	/** Send one datagram to the client address `remote` (`ip:port`). */
 	send(remote: string, datagram: Uint8Array): void;
@@ -30,7 +30,13 @@ interface QuicRequest {
 	method: string;
 	url: string;
 	headers: [string, string][];
-	body: Uint8Array;
+	/** Client address (`ip:port`) the request came from. */
+	remote: string;
+}
+
+/** `203.0.113.7:1234` → `203.0.113.7`, `[2001:db8::1]:1234` → `2001:db8::1`. */
+function ipOf(address: string): string {
+	return address.slice(0, address.lastIndexOf(":")).replace(/^\[|\]$/g, "");
 }
 
 /**
@@ -98,17 +104,46 @@ export class QuicEngine {
 		}
 	}
 
+	/** The upload for request `id`, read on demand so the client is paced by the app. */
+	#requestBody(id: number, exchange: { answered: boolean }): ReadableStream<Uint8Array> {
+		return new ReadableStream<Uint8Array>({
+			pull: async (controller) => {
+				for (;;) {
+					// Once the response is complete the rest of the upload is
+					// abandoned; nobody is left to care, so just end the stream.
+					if (exchange.answered) return controller.close();
+					if (this.#closed) return controller.error(new Error("connection closed"));
+					const chunk = this.#server.readBody(id) as Uint8Array | null | undefined | false;
+					if (chunk instanceof Uint8Array) {
+						controller.enqueue(chunk);
+						this.#pump(); // reading frees flow control credit to send
+						return;
+					}
+					if (chunk === null) return controller.close();
+					if (chunk === false) return controller.error(new Error("upload aborted"));
+					await new Promise<void>((resolve) => this.#waiters.push(resolve));
+				}
+			},
+		});
+	}
+
 	async #handle(incoming: QuicRequest): Promise<void> {
 		const server = this.#server;
 		const { id, method } = incoming;
+		const exchange = { answered: false };
 		let response: Response;
 		try {
 			await null; // never re-enter #pump() synchronously
-			const hasBody = method !== "GET" && method !== "HEAD" && incoming.body.byteLength > 0;
+			// Only this server may say who the client is.
+			const headers = new Headers(incoming.headers.filter(([name]) => !name.startsWith("cf-")));
+			const ip = ipOf(incoming.remote);
+			headers.set("cf-connecting-ip", ip);
+			headers.set("x-real-ip", ip);
+			const hasBody = method !== "GET" && method !== "HEAD";
 			const request = new Request(incoming.url, {
 				method,
-				headers: incoming.headers,
-				body: hasBody ? incoming.body : undefined,
+				headers,
+				body: hasBody ? this.#requestBody(id, exchange) : undefined,
 				signal: this.#abort.signal,
 			});
 			response = await this.#options.fetch(request);
@@ -140,8 +175,13 @@ export class QuicEngine {
 			}
 			if (!this.#closed) server.finish(id);
 		} catch (error) {
-			console.error("response stream failed", error);
-			if (!this.#closed) server.abort(id);
+			// A response cut short by the connection going away is not news.
+			if (!this.#closed) {
+				console.error("response stream failed", error);
+				server.abort(id);
+			}
+		} finally {
+			exchange.answered = true;
 		}
 		this.#pump();
 	}
