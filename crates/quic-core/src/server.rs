@@ -68,17 +68,6 @@ impl TlsIdentity {
             .ok_or("private key PEM contains no key")?;
         Ok(Self { certs, key })
     }
-
-    /// Throwaway certificate for local development.
-    pub fn self_signed(names: Vec<String>) -> Result<Self, String> {
-        let cert = rcgen::generate_simple_self_signed(names).map_err(|e| e.to_string())?;
-        let key =
-            PrivateKeyDer::try_from(cert.key_pair.serialize_der()).map_err(|e| e.to_string())?;
-        Ok(Self {
-            certs: vec![cert.cert.der().clone()],
-            key,
-        })
-    }
 }
 
 /// Build the (expensive, reusable) QUIC server configuration.

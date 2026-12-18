@@ -10,6 +10,7 @@
     "deploy": "wrangler deploy",
     "types": "wrangler types",
     "typecheck": "wrangler types && tsc --noEmit",
+    "test": "./scripts/smoke-test.sh",
     "client": "cargo run -q -p h3-client --"
   },
   "devDependencies": {

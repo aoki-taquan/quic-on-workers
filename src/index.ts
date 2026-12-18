@@ -9,6 +9,13 @@ export default {
 			await socket.close();
 			return;
 		}
+		if (!env.TLS_CERT || !env.TLS_KEY) {
+			// Never fall back to a made-up certificate: clients would rightly
+			// reject it, and nothing would point at the missing secrets.
+			console.error("QUIC is disabled: set the TLS_CERT and TLS_KEY secrets (locally: npm run dev:cert)");
+			await socket.close();
+			return;
+		}
 		await handleFlow(socket, {
 			cert: env.TLS_CERT,
 			key: env.TLS_KEY,

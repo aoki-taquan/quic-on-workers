@@ -1,9 +1,9 @@
 import { QuicEngine } from "./quic";
 
 export interface FlowOptions {
-	/** Certificate chain and private key in PEM. Omit both for a self-signed dev certificate. */
-	cert?: string;
-	key?: string;
+	/** Certificate chain and private key in PEM. */
+	cert: string;
+	key: string;
 	/** Called for every HTTP/3 request. */
 	fetch(request: Request): Response | Promise<Response>;
 }

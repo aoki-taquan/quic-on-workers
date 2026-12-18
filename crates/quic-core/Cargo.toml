@@ -17,7 +17,6 @@ h3 = "=0.0.8"
 http = "1"
 bytes = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 web-time = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

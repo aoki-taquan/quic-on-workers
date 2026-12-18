@@ -10,23 +10,16 @@ use wasm_bindgen::prelude::*;
 use crate::server::{server_config, BodyRead, Server, TlsIdentity};
 
 thread_local! {
-    /// TLS setup (and dev certificate generation) is reused across flows in an isolate.
+    /// TLS setup is reused across flows in an isolate.
     static CONFIG: RefCell<Option<Arc<quinn_proto::ServerConfig>>> = const { RefCell::new(None) };
 }
 
-fn config(
-    cert_pem: Option<String>,
-    key_pem: Option<String>,
-) -> Result<Arc<quinn_proto::ServerConfig>, JsError> {
+fn config(cert_pem: &str, key_pem: &str) -> Result<Arc<quinn_proto::ServerConfig>, JsError> {
     CONFIG.with(|cell| {
         if let Some(config) = cell.borrow().as_ref() {
             return Ok(config.clone());
         }
-        let identity = match (cert_pem, key_pem) {
-            (Some(cert), Some(key)) => TlsIdentity::from_pem(&cert, &key),
-            _ => TlsIdentity::self_signed(vec!["localhost".into()]),
-        }
-        .map_err(|e| JsError::new(&e))?;
+        let identity = TlsIdentity::from_pem(cert_pem, key_pem).map_err(|e| JsError::new(&e))?;
         let config = server_config(identity).map_err(|e| JsError::new(&e))?;
         *cell.borrow_mut() = Some(config.clone());
         Ok(config)
@@ -40,14 +33,10 @@ pub struct QuicServer {
 
 #[wasm_bindgen]
 impl QuicServer {
-    /// `remote` is the client's `ip:port`. Without a certificate and key
-    /// (PEM), a self-signed certificate for `localhost` is generated.
+    /// `remote` is the client's `ip:port`; the certificate chain and private
+    /// key are PEM.
     #[wasm_bindgen(constructor)]
-    pub fn new(
-        remote: &str,
-        cert_pem: Option<String>,
-        key_pem: Option<String>,
-    ) -> Result<QuicServer, JsError> {
+    pub fn new(remote: &str, cert_pem: &str, key_pem: &str) -> Result<QuicServer, JsError> {
         console_error_panic_hook::set_once();
         let remote: SocketAddr = remote
             .parse()

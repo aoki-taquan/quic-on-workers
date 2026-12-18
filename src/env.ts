@@ -1,7 +1,7 @@
 export interface Env {
-	/** PEM certificate chain for the Spectrum hostname (secret). */
+	/** PEM certificate chain for the Spectrum hostname (secret). Required for QUIC. */
 	TLS_CERT?: string;
-	/** PEM private key (secret). */
+	/** PEM private key (secret). Required for QUIC. */
 	TLS_KEY?: string;
 	/**
 	 * Alt-Svc value advertised on plain HTTP responses so browsers discover

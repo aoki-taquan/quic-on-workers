@@ -9,9 +9,9 @@ const HIGH_WATER_MARK = 256 * 1024;
 export interface QuicOptions {
 	/** Client address (`ip:port`) of the UDP flow. */
 	remote: string;
-	/** Certificate chain and private key in PEM. Omit both for a self-signed dev certificate. */
-	cert?: string;
-	key?: string;
+	/** Certificate chain and private key in PEM. */
+	cert: string;
+	key: string;
 	/** Called for every HTTP/3 request. The request body is streamed. */
 	fetch(request: Request): Response | Promise<Response>;
 	/** Send one datagram to the client. */

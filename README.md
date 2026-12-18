@@ -48,13 +48,19 @@ npm install
 
 ## ローカルで動かす
 
+QUIC には証明書が必須です。最初に 1 回、ローカル用の自己署名証明書を `.dev.vars` に作ります（Chrome 用の起動フラグも表示されます）。
+
+```bash
+npm run dev:cert
+```
+
 `wrangler.toml` の `[[connect]]` により、`wrangler dev` が UDP 4433 で待ち受けます（WASM は自動でビルドされます）。
 
 ```bash
 npm run dev
 ```
 
-別のターミナルから、同梱の HTTP/3 クライアントで確認します。証明書を設定していない場合は自己署名証明書になるので `-k` を付けます。
+別のターミナルから、同梱の HTTP/3 クライアントで確認します。ローカルの証明書は自己署名なので `-k` を付けます。
 
 ```bash
 npm run client -- -k --connect 127.0.0.1:4433 https://localhost:4433/
@@ -78,17 +84,19 @@ HTTP/3 対応の curl があれば `curl -k --http3-only https://localhost:4433/
 | `/stream` | 200ms ごとに 1 行ずつストリーミング |
 | `/bytes/<n>` | n バイトのダミーデータ |
 
+## テスト
+
+`wrangler dev` を起動し、同梱クライアントで実際に UDP 越しの HTTP/3 を話して結果を確かめるスモークテストです（GET、POST、ストリーミングのアップロードとダウンロード、404、アップロード途中のレスポンス）。GitHub Actions でも push ごとに走ります。
+
+```bash
+npm test
+```
+
 ## Chrome で開く
 
 Chromium 158 で、ページ表示・200KB の POST・ストリーミング・3MB × 6 本の並列ダウンロードがすべて `h3` で通ることを確認しています。
 
-ローカルでは、Chrome が信頼できる固定の証明書が必要です。次のコマンドが自己署名証明書を `.dev.vars` に書き、Chrome の起動フラグを表示します。
-
-```bash
-npm run dev:cert
-```
-
-`npm run dev` を再起動し、表示されたフラグ（`--origin-to-force-quic-on` など）を付けて Chrome を起動して `https://localhost:4433/` を開きます。
+ローカルでは、`npm run dev:cert` が表示したフラグ（`--origin-to-force-quic-on` など）を付けて Chrome を起動し、`https://localhost:4433/` を開きます。証明書を作り直すとフラグの値も変わります。
 
 本番では正規の証明書に加えて、ブラウザに「ここで h3 が話せる」と知らせる必要があります（ブラウザは最初から QUIC では繋ぎに来ません）。`ALT_SVC` 変数を設定すると、Worker の通常の HTTP レスポンスに `Alt-Svc` ヘッダが付きます。
 
@@ -107,7 +115,7 @@ ALT_SVC = 'h3="quic.example.com:443"; ma=86400'
    npm run deploy
    ```
 
-2. Spectrum のホスト名用の証明書（例: Let's Encrypt を DNS-01 で取得）を PEM のままシークレットに入れます。Spectrum は UDP の TLS を終端しないので、証明書は Worker 自身が提示します。
+2. Spectrum のホスト名用の証明書（例: Let's Encrypt を DNS-01 で取得）を PEM のままシークレットに入れます。Spectrum は UDP の TLS を終端しないので、証明書は Worker 自身が提示します。`TLS_CERT` と `TLS_KEY` が無い場合、Worker は UDP フローを閉じてエラーをログに出します（勝手に自己署名証明書で動くことはありません）。
 
    ```bash
    npx wrangler secret put TLS_CERT < fullchain.pem
@@ -153,3 +161,4 @@ Pro / Business ゾーンでは Worker オリジンの UDP アプリはゾーン�
 | `src/app.ts` | アプリ本体（fetch 形式） |
 | `crates/quic-core` | QUIC + HTTP/3 の sans-IO サーバ（Rust → WASM） |
 | `crates/h3-client` | テスト用 HTTP/3 クライアント |
+| `scripts/smoke-test.sh` | スモークテスト（`npm test`） |
