@@ -1,5 +1,5 @@
 import wasmModule from "../pkg/quic_core_bg.wasm";
-import { canonicalAddress, initSync, QuicServer } from "../pkg/quic_core.js";
+import { initSync, QuicServer } from "../pkg/quic_core.js";
 
 initSync({ module: wasmModule });
 
@@ -7,22 +7,17 @@ initSync({ module: wasmModule });
 const HIGH_WATER_MARK = 256 * 1024;
 
 export interface QuicOptions {
-	/** Routing prefix (8 bytes) placed at the start of every connection ID. */
-	cidPrefix: Uint8Array;
+	/** Client address (`ip:port`) of the UDP flow. */
+	remote: string;
 	/** Certificate chain and private key in PEM. Omit both for a self-signed dev certificate. */
 	cert?: string;
 	key?: string;
 	/** Called for every HTTP/3 request. The request body is streamed. */
 	fetch(request: Request): Response | Promise<Response>;
-	/** Send one datagram to the client address `remote` (`ip:port`). */
-	send(remote: string, datagram: Uint8Array): void;
+	/** Send one datagram to the client. */
+	send(datagram: Uint8Array): void;
 	/** Called once every connection has fully closed. */
 	finished(): void;
-}
-
-/** Client address in the exact form `QuicOptions.send` reports destinations. */
-export function normalizeAddress(address: string): string | undefined {
-	return canonicalAddress(address);
 }
 
 interface QuicRequest {
@@ -40,12 +35,11 @@ function ipOf(address: string): string {
 }
 
 /**
- * QUIC + HTTP/3 server driven by datagrams.
+ * QUIC + HTTP/3 server for one UDP flow, driven by datagrams.
  *
  * The protocol state machine lives in WebAssembly and does no I/O; this class
  * feeds it datagrams, runs its timers, and turns HTTP/3 requests into
- * `fetch()` calls. Datagrams may arrive from any client address: connections
- * follow a client that changes address.
+ * `fetch()` calls.
  */
 export class QuicEngine {
 	#server: QuicServer;
@@ -57,13 +51,13 @@ export class QuicEngine {
 
 	constructor(options: QuicOptions) {
 		this.#options = options;
-		this.#server = new QuicServer(options.cidPrefix, options.cert, options.key);
+		this.#server = new QuicServer(options.remote, options.cert, options.key);
 	}
 
-	/** Feed one datagram received from the client address `remote`. */
-	recv(remote: string, datagram: Uint8Array): void {
+	/** Feed one datagram received from the client. */
+	recv(datagram: Uint8Array): void {
 		if (this.#closed) return;
-		this.#server.recv(remote, datagram);
+		this.#server.recv(datagram);
 		this.#pump();
 	}
 
@@ -81,7 +75,7 @@ export class QuicEngine {
 		if (this.#closed) return;
 		const server = this.#server;
 		for (let datagram; (datagram = server.pollTransmit()); ) {
-			this.#options.send(server.transmitDestination(), datagram);
+			this.#options.send(datagram);
 		}
 		for (let request; (request = server.pollRequest() as QuicRequest | undefined); ) {
 			void this.#handle(request);

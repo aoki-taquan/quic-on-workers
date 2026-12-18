@@ -7,16 +7,6 @@ compatibility_date = "2026-12-16"
 command = "npm run build:wasm"
 watch_dir = ["crates", "src"]
 
-# One Durable Object per QUIC connection; UDP flows are routed to it by
-# connection ID, so a connection survives the client changing address.
-[[durable_objects.bindings]]
-name = "QUIC"
-class_name = "QuicConnection"
-
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["QuicConnection"]
-
 [observability]
 enabled = true
 

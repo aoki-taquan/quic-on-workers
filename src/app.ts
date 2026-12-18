@@ -8,9 +8,9 @@ export type AppContext = Pick<ExecutionContext, "waitUntil">;
  * requests arriving over the QUIC connections this Worker terminates and
  * requests to the Worker's normal HTTP entrypoint.
  *
- * For HTTP/3 it is called directly from the invocation that holds the QUIC
- * connection, so all requests on one connection share that invocation's
- * limits, and `ctx.waitUntil` extends that invocation.
+ * For HTTP/3 it is called directly from the connect() invocation that holds
+ * the QUIC connection, so all requests on one connection share that
+ * invocation's limits, and `ctx.waitUntil` extends that invocation.
  */
 export async function app(
 	request: Request,

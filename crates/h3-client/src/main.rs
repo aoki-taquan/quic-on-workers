@@ -1,11 +1,8 @@
 //! Minimal HTTP/3 client for exercising the Worker.
 //!
-//!   h3-client [--insecure] [--connect IP:PORT] [--rebind] [--pause SECS] [-d BODY | --upload BYTES] URL
+//!   h3-client [--insecure] [--connect IP:PORT] [-d BODY | --upload BYTES] URL
 //!
-//! With --rebind the request is sent twice on one connection, switching to a
-//! new local UDP port in between to simulate the client changing address.
 //! --upload streams that many bytes of filler as the request body.
-//! --pause waits that long after switching before the second request.
 //!
 //! Prints status and headers to stderr and the response body to stdout.
 
@@ -70,8 +67,6 @@ impl ServerCertVerifier for NoVerify {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let mut insecure = false;
-    let mut rebind = false;
-    let mut pause = 0u64;
     let mut upload = 0usize;
     let mut connect: Option<String> = None;
     let mut body: Option<String> = None;
@@ -80,9 +75,7 @@ async fn main() -> Result<(), Error> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--insecure" | "-k" => insecure = true,
-            "--rebind" => rebind = true,
             "--upload" => upload = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-            "--pause" => pause = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--connect" => connect = args.next(),
             "-d" => body = args.next(),
             _ => url = Some(arg),
@@ -142,53 +135,44 @@ async fn main() -> Result<(), Error> {
     } else {
         "GET"
     };
-    let rounds = if rebind { 2 } else { 1 };
-    for round in 0..rounds {
-        if round > 0 {
-            let socket = std::net::UdpSocket::bind(bind)?;
-            eprintln!("* rebinding to {}", socket.local_addr()?);
-            endpoint.rebind(socket)?;
-            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+    let request = http::Request::builder()
+        .method(method)
+        .uri(uri.clone())
+        .body(())?;
+    let (mut sender, mut stream) = send_request.send_request(request).await?.split();
+    // Upload while reading: the server may answer (and stop reading)
+    // before it has seen the whole request body.
+    let body = body.clone();
+    let uploading = tokio::spawn(async move {
+        if let Some(body) = body {
+            sender.send_data(Bytes::from(body)).await?;
         }
-        let request = http::Request::builder()
-            .method(method)
-            .uri(uri.clone())
-            .body(())?;
-        let (mut sender, mut stream) = send_request.send_request(request).await?.split();
-        // Upload while reading: the server may answer (and stop reading)
-        // before it has seen the whole request body.
-        let body = body.clone();
-        let uploading = tokio::spawn(async move {
-            if let Some(body) = body {
-                sender.send_data(Bytes::from(body)).await?;
-            }
-            let block = Bytes::from(vec![b'u'; 64 * 1024]);
-            let mut remaining = upload;
-            while remaining > 0 {
-                let size = remaining.min(block.len());
-                sender.send_data(block.slice(..size)).await?;
-                remaining -= size;
-            }
-            sender.finish().await
-        });
+        let block = Bytes::from(vec![b'u'; 64 * 1024]);
+        let mut remaining = upload;
+        while remaining > 0 {
+            let size = remaining.min(block.len());
+            sender.send_data(block.slice(..size)).await?;
+            remaining -= size;
+        }
+        sender.finish().await
+    });
 
-        let response = stream.recv_response().await?;
-        eprintln!("< HTTP/3 {}", response.status());
-        for (name, value) in response.headers() {
-            eprintln!("< {name}: {}", value.to_str().unwrap_or("<binary>"));
-        }
-        let mut out = tokio::io::stdout();
-        let mut total = 0usize;
-        while let Some(mut chunk) = stream.recv_data().await? {
-            total += chunk.remaining();
-            out.write_all(&chunk.copy_to_bytes(chunk.remaining()))
-                .await?;
-        }
-        out.flush().await?;
-        eprintln!("* body: {total} bytes");
-        if let Err(error) = uploading.await? {
-            eprintln!("* upload ended early: {error}");
-        }
+    let response = stream.recv_response().await?;
+    eprintln!("< HTTP/3 {}", response.status());
+    for (name, value) in response.headers() {
+        eprintln!("< {name}: {}", value.to_str().unwrap_or("<binary>"));
+    }
+    let mut out = tokio::io::stdout();
+    let mut total = 0usize;
+    while let Some(mut chunk) = stream.recv_data().await? {
+        total += chunk.remaining();
+        out.write_all(&chunk.copy_to_bytes(chunk.remaining()))
+            .await?;
+    }
+    out.flush().await?;
+    eprintln!("* body: {total} bytes");
+    if let Err(error) = uploading.await? {
+        eprintln!("* upload ended early: {error}");
     }
 
     drop(send_request);

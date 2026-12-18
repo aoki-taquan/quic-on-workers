@@ -22,10 +22,9 @@ use h3::error::Code;
 use http::{HeaderName, HeaderValue, Response, StatusCode};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use quinn_proto::{
-    ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, Endpoint, EndpointConfig,
-    Event, IdleTimeout, MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt,
+    ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event, IdleTimeout,
+    MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use web_time::Instant;
 
@@ -96,9 +95,9 @@ pub fn server_config(identity: TlsIdentity) -> Result<Arc<ServerConfig>, String>
 
     let crypto = QuicServerConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
-    // Packets are routed to this server by connection ID, not by client
-    // address, so clients may change address mid-connection.
-    config.migration(true);
+    // Each UDP flow is its own handler invocation, so a client that changes
+    // address can never reach the same connection state again.
+    config.migration(false);
 
     let mut transport = TransportConfig::default();
     transport
@@ -172,42 +171,13 @@ struct App {
 
 type SharedApp = Rc<RefCell<App>>;
 
-/// Length of the routing prefix at the start of every connection ID.
-pub const CID_PREFIX_LEN: usize = 8;
-/// Total connection ID length: routing prefix plus random bytes.
-pub const CID_LEN: usize = 16;
-
-/// Issues connection IDs that all start with the same prefix, so that whoever
-/// sits in front of this server can route a packet to it by looking only at
-/// the destination connection ID, whatever address the packet came from.
-struct PrefixedCidGenerator {
-    prefix: [u8; CID_PREFIX_LEN],
-}
-
-impl ConnectionIdGenerator for PrefixedCidGenerator {
-    fn generate_cid(&mut self) -> ConnectionId {
-        let mut cid = [0u8; CID_LEN];
-        cid[..CID_PREFIX_LEN].copy_from_slice(&self.prefix);
-        SystemRandom::new()
-            .fill(&mut cid[CID_PREFIX_LEN..])
-            .expect("system randomness");
-        ConnectionId::new(&cid)
-    }
-
-    fn cid_len(&self) -> usize {
-        CID_LEN
-    }
-
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
-    }
-}
-
 pub struct Server {
     endpoint: Endpoint,
+    /// The client address of the UDP flow this server is bound to.
+    remote: SocketAddr,
     conns: HashMap<ConnectionHandle, Shared>,
     /// Datagrams produced by the endpoint itself (version negotiation, refusals).
-    outbox: VecDeque<(SocketAddr, Vec<u8>)>,
+    outbox: VecDeque<Vec<u8>>,
     pool: LocalPool,
     spawner: LocalSpawner,
     app: SharedApp,
@@ -215,19 +185,18 @@ pub struct Server {
 }
 
 impl Server {
-    /// `cid_prefix` is the routing prefix put on every connection ID.
-    pub fn new(config: Arc<ServerConfig>, cid_prefix: [u8; CID_PREFIX_LEN]) -> Self {
+    /// `remote` is the client address of the UDP flow.
+    pub fn new(config: Arc<ServerConfig>, remote: SocketAddr) -> Self {
         let mut endpoint_config = EndpointConfig::default();
         endpoint_config
             .max_udp_payload_size(MAX_DATAGRAM)
             .expect("valid payload size");
-        endpoint_config
-            .cid_generator(move || Box::new(PrefixedCidGenerator { prefix: cid_prefix }));
         let endpoint = Endpoint::new(Arc::new(endpoint_config), Some(config), true, None);
         let pool = LocalPool::new();
         let spawner = pool.spawner();
         Self {
             endpoint,
+            remote,
             conns: HashMap::new(),
             outbox: VecDeque::new(),
             pool,
@@ -237,13 +206,13 @@ impl Server {
         }
     }
 
-    /// Feed one UDP datagram received from `remote`.
-    pub fn recv(&mut self, remote: SocketAddr, data: &[u8]) {
+    /// Feed one received UDP datagram.
+    pub fn recv(&mut self, data: &[u8]) {
         let now = Instant::now();
         let mut buf = Vec::new();
-        let event = self
-            .endpoint
-            .handle(now, remote, None, None, BytesMut::from(data), &mut buf);
+        let event =
+            self.endpoint
+                .handle(now, self.remote, None, None, BytesMut::from(data), &mut buf);
         match event {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                 if let Some(shared) = self.conns.get(&handle) {
@@ -255,15 +224,13 @@ impl Server {
                     Ok((handle, conn)) => self.start_connection(handle, conn),
                     Err(err) => {
                         if let Some(transmit) = err.response {
-                            self.outbox
-                                .push_back((transmit.destination, buf[..transmit.size].to_vec()));
+                            self.outbox.push_back(buf[..transmit.size].to_vec());
                         }
                     }
                 }
             }
             Some(DatagramEvent::Response(transmit)) => {
-                self.outbox
-                    .push_back((transmit.destination, buf[..transmit.size].to_vec()));
+                self.outbox.push_back(buf[..transmit.size].to_vec());
             }
             None => {}
         }
@@ -292,8 +259,8 @@ impl Server {
             .map(|t| t.saturating_duration_since(now))
     }
 
-    /// Next UDP datagram to send, and the client address to send it to.
-    pub fn poll_transmit(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+    /// Next UDP datagram to send to the client.
+    pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
         if let Some(datagram) = self.outbox.pop_front() {
             return Some(datagram);
         }
@@ -303,7 +270,7 @@ impl Server {
             let mut s = shared.borrow_mut();
             if let Some(transmit) = s.conn.poll_transmit(now, 1, &mut buf) {
                 buf.truncate(transmit.size);
-                return Some((transmit.destination, buf));
+                return Some(buf);
             }
         }
         None

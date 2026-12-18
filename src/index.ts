@@ -2,8 +2,6 @@ import { app } from "./app";
 import type { Env } from "./env";
 import { handleFlow } from "./flow";
 
-export { QuicConnection } from "./durable";
-
 export default {
 	// Inbound UDP flow (Spectrum, or the [[connect]] trigger in `wrangler dev`).
 	async connect(socket: Socket, env: Env, ctx: ExecutionContext): Promise<void> {
@@ -11,7 +9,11 @@ export default {
 			await socket.close();
 			return;
 		}
-		await handleFlow(socket, env, (request) => app(request, env, ctx, "h3-in-worker"));
+		await handleFlow(socket, {
+			cert: env.TLS_CERT,
+			key: env.TLS_KEY,
+			fetch: (request) => app(request, env, ctx, "h3-in-worker"),
+		});
 	},
 
 	// The same app over the Worker's regular HTTP entrypoint.
